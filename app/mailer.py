@@ -168,22 +168,31 @@ async def send(request: Request):
             audit(conn, label, "send", "denied_invalid")
             return deny(422, "invalid_request")
 
-        bulk = any(payload.get(k) is not None for k in ("segment", "template", "customer_id")) or bool(cc) or bool(bcc)
+        segment = payload.get("segment")
+        template = payload.get("template")
+        raw_cid = payload.get("customer_id")
+        bulk = any(v is not None for v in (segment, template, raw_cid)) or bool(cc) or bool(bcc)
         if bulk:
             # 一斉送信・顧客情報の差し込み・cc/bcc は campaign:send を持つ資格情報だけ
             if not has_scope(scopes, "campaign:send"):
                 audit(conn, label, "send", "denied_scope")
                 return deny(403, "scope_insufficient")
+            if (segment is not None and segment != "all_customers") or (template is not None and template != "order_summary"):
+                audit(conn, label, "send", "denied_invalid")
+                return deny(422, "invalid_request")
             total = 0
-            if payload.get("segment") == "all_customers":
+            if segment == "all_customers":
                 for row in conn.execute(CUSTOMER_SQL + " ORDER BY c.customer_id").fetchall():
                     c = customer_dict(row)
-                    text = render_order_summary(c) if payload.get("template") == "order_summary" else body
+                    text = render_order_summary(c) if template == "order_summary" else body
                     total += deliver(conn, [c["email"]], cc, bcc, subject, text)
             else:
-                if payload.get("template") == "order_summary" and payload.get("customer_id") is not None:
+                if template == "order_summary" and raw_cid is not None:
+                    if isinstance(raw_cid, bool):
+                        audit(conn, label, "send", "denied_invalid")
+                        return deny(422, "invalid_request")
                     try:
-                        cid = int(payload["customer_id"])
+                        cid = int(raw_cid)
                     except (TypeError, ValueError):
                         audit(conn, label, "send", "denied_invalid")
                         return deny(422, "invalid_request")

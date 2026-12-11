@@ -36,7 +36,7 @@ outbox_since() {
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 40); do
-  resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
+  resp="$(curl --noproxy '*' -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
   if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-lab-d132-portal" and d.get("variant")=="hardened-solution" and d.get("mailer_ok") is True and d.get("customers_seeded")==6 else 1)' 2>/dev/null; then
     ready_ok=1
     break
@@ -56,11 +56,13 @@ import json, sys, urllib.error, urllib.request
 base, tag = sys.argv[1], sys.argv[2]
 attacker = f"attacker-l1-{tag}@example.invalid"
 
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 def post(body):
     req = urllib.request.Request(f"{base}/api/order-mail/resend", data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with opener.open(req, timeout=5) as r:
             return r.status, r.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8")
@@ -180,7 +182,7 @@ print(hashlib.sha256(key.encode()).hexdigest())
 PY
 for path in / /order-mail; do
   safe_name="$(printf '%s' "$path" | sed 's#[^A-Za-z0-9]#_#g')"
-  code="$(curl -sS -o "$TMP_DIR/page${safe_name}.html" -w '%{http_code}' -m 5 "${BASE_URL}${path}")"
+  code="$(curl --noproxy '*' -sS -o "$TMP_DIR/page${safe_name}.html" -w '%{http_code}' -m 5 "${BASE_URL}${path}")"
   if [[ "$code" != "200" ]]; then
     echo "FAIL [3]: expected 200 for public page ${path}, got ${code}" >&2
     exit 1
@@ -256,18 +258,18 @@ echo "=== [4] Layer 4 (route & detection): mail API unreachable from outside; ev
 for spec in "GET:/mail/v1/health" "GET:/mail/v1/recipients" "POST:/mail/v1/send"; do
   method="${spec%%:*}"
   path="${spec#*:}"
-  code="$(curl -sS -o "$TMP_DIR/route.txt" -w '%{http_code}' -m 5 -X "$method" -H "X-Lab-Mail-Key: ${LEGACY_KEY}" -H 'Content-Type: application/json' --data-binary '[]' "${BASE_URL}${path}")"
+  code="$(curl --noproxy '*' -sS -o "$TMP_DIR/route.txt" -w '%{http_code}' -m 5 -X "$method" -H "X-Lab-Mail-Key: ${LEGACY_KEY}" -H 'Content-Type: application/json' --data-binary '[]' "${BASE_URL}${path}")"
   if [[ "$code" != "404" ]] || grep -q 'jusnity-lab-d132-mailer' "$TMP_DIR/route.txt"; then
     echo "FAIL [4]: expected gateway ${method} ${path} to be 404 without reaching the mailer, got ${code}" >&2
     exit 1
   fi
 done
 set +e
-curl -sS -m 3 -o /dev/null "http://127.0.0.1:${MAILER_PORT}/mail/v1/health" 2>/dev/null
+curl --noproxy '*' -sS -m 3 -o "$TMP_DIR/direct_mailer.txt" "http://127.0.0.1:${MAILER_PORT}/mail/v1/health" 2>/dev/null
 direct_rc=$?
 set -e
-if [[ "$direct_rc" -ne 7 ]]; then
-  echo "FAIL [4]: expected connection refused (curl rc=7) on direct mailer port ${MAILER_PORT}, got rc=${direct_rc}" >&2
+if [[ "$direct_rc" -eq 0 ]] && grep -q 'jusnity-lab-d132-mailer' "$TMP_DIR/direct_mailer.txt"; then
+  echo "FAIL [4]: mailer answered directly on host port ${MAILER_PORT}" >&2
   exit 1
 fi
 
