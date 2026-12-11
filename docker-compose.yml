@@ -1,0 +1,52 @@
+name: jusnity-lab-d132-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_shop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  mailer:
+    build: ./app
+    command: ["uvicorn", "mailer:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DATABASE_URL: postgresql://mailer_app:mailer_app_demo_pass@db:5432/lab_shop
+    depends_on:
+      db:
+        condition: service_healthy
+    # 不備：配信システムの API がホスト側にも直接開いている
+    ports:
+      - "127.0.0.1:${LAB_MAILER_PORT:-23281}:8000"
+
+  portal:
+    build: ./app
+    command: ["uvicorn", "portal:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DATABASE_URL: postgresql://portal_app:portal_app_demo_pass@db:5432/lab_shop
+      LAB_MAILER_URL: http://mailer:8000
+      # 不備：フォーム用・配信用・顧客一覧用を兼ねる共用の資格情報（公開ページにも埋め込まれる）
+      LAB_MAIL_KEY: lab_mailkey_legacy_demo
+    depends_on:
+      db:
+        condition: service_healthy
+      mailer:
+        condition: service_started
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - portal
+      - mailer
+    ports:
+      - "127.0.0.1:${LAB_PORT:-23280}:8080"
