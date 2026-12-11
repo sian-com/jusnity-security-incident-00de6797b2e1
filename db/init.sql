@@ -70,13 +70,16 @@ INSERT INTO orders (order_no, customer_id, item_summary, amount_jpy, ordered_at)
     ('ORD-100005', 5, '架空の扇子 x1',            4100, '2026-10-05 14:00+09'),
     ('ORD-100006', 6, '架空の風呂敷 x2',          6000, '2026-10-06 15:00+09');
 
--- 不備：フォーム用・配信用・顧客一覧の取得を1本の共用資格情報でまかなっている。
--- しかも同じ値が公開ページに埋め込まれている（app/portal.py の /order-mail）。
-INSERT INTO mail_api_credentials (label, key_sha256, scopes) VALUES
+-- 層3：公開ページに埋め込まれていた共用の旧資格情報は無効化（revoked_at）し、
+-- フォーム用の新しい資格情報を単発送信の権限だけで発行する（値は portal の環境変数だけに渡す）。
+-- 層2：顧客一覧の取得と一斉送信は、別の運用バッチ用資格情報だけに持たせる。
+INSERT INTO mail_api_credentials (label, key_sha256, scopes, revoked_at) VALUES
     ('portal_form_legacy', encode(sha256(convert_to('lab_mailkey_legacy_demo', 'UTF8')), 'hex'),
-        ARRAY['send:transactional', 'recipients:read', 'campaign:send']),
+        ARRAY['send:transactional', 'recipients:read', 'campaign:send'], now()),
+    ('portal_form_v2',     encode(sha256(convert_to('lab_mailkey_portal_v2_demo', 'UTF8')), 'hex'),
+        ARRAY['send:transactional'], NULL),
     ('ops_batch',          encode(sha256(convert_to('lab_mailkey_ops_batch_demo', 'UTF8')), 'hex'),
-        ARRAY['recipients:read', 'campaign:send']);
+        ARRAY['recipients:read', 'campaign:send'], NULL);
 
 GRANT SELECT ON customers, orders TO portal_app;
 GRANT SELECT ON customers, orders, mail_api_credentials TO mailer_app;

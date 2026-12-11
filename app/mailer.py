@@ -1,12 +1,12 @@
 """教材用のメール配信システム（模擬）。実際のメールは送らず mail_outbox に1宛先1行で積む。
 
-main ブランチ（脆弱性あり）の構成：
-- 資格情報は DB の SHA-256 と照合するが、無効化（revoked_at）も権限範囲（scopes）も見ない
-- 顧客一覧の取得（/mail/v1/recipients）と、全顧客あての一斉送信・顧客情報の差し込みを、どの資格情報でも使える
-- 宛先・件名を検査せずにヘッダー文字列へ連結する（改行を入れると宛先ヘッダーを足せる）
-- アクセス記録（mail_access_logs）を書かない
+solution ブランチ（多層修正済み）：
+- 層2（メール配信システム）：資格情報ごとの権限範囲（scopes）を確かめ、宛先・件名の改行を拒否する
+- 層3（認証情報）：無効化された資格情報（revoked_at）を拒否する
+- 層4（検知）：すべての呼び出しを、資格情報の値・宛先・本文を含めずに mail_access_logs へ記録する
 """
 import os
+import re
 from typing import Any
 
 import psycopg
@@ -14,10 +14,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 SERVICE_ID = "jusnity-lab-d132-mailer"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 FROM_ADDR = "no-reply@shop.example.invalid"
 KEY_HEADER = "x-lab-mail-key"
+MAX_TRANSACTIONAL_RCPTS = 5
+ADDR_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,180}\.[A-Za-z]{2,24}")
 
 app = FastAPI(title="Lab Mail Delivery (demo)", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -36,14 +38,18 @@ def db():
     return psycopg.connect(DATABASE_URL, autocommit=True)
 
 
-def as_list(value: Any) -> list[str]:
+def as_list(value: Any) -> list[str] | None:
     if value is None:
         return []
     if isinstance(value, str):
         return [value]
-    if isinstance(value, list):
-        return [str(v) for v in value]
-    return [str(value)]
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return list(value)
+    return None
+
+
+def valid_addr(a: str) -> bool:
+    return ADDR_RE.fullmatch(a) is not None
 
 
 def customer_dict(row) -> dict:
@@ -63,41 +69,59 @@ def render_order_summary(c: dict) -> str:
 
 
 def deliver(conn, to: list[str], cc: list[str], bcc: list[str], subject: str, body: str) -> int:
-    """ヘッダー文字列を組み立て、To/Cc/Bcc 行から宛先を読み取って送信箱に積む（模擬 MTA）。"""
-    head = f"From: {FROM_ADDR}\nTo: {', '.join(to)}\n"
-    if cc:
-        head += f"Cc: {', '.join(cc)}\n"
-    if bcc:
-        head += f"Bcc: {', '.join(bcc)}\n"
-    head += f"Subject: {subject}\n"
-    rcpts: list[str] = []
-    for line in head.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        name, sep, value = line.partition(":")
-        if sep and name.strip().lower() in ("to", "cc", "bcc"):
-            rcpts.extend(a.strip() for a in value.split(",") if a.strip())
+    """宛先は検査済みのものだけを受け取り、ヘッダー文字列を経由せずに送信箱へ積む（模擬 MTA）。"""
+    rcpts = [*to, *cc, *bcc]
     for rcpt in rcpts:
         conn.execute(
             "INSERT INTO mail_outbox (rcpt, subject, body) VALUES (%s, %s, %s)",
-            (rcpt, subject.splitlines()[0] if subject else "", body),
+            (rcpt, subject, body),
         )
     return len(rcpts)
 
 
-def authenticate(conn, request: Request):
+def audit(conn, cred_label: str | None, endpoint: str, decision: str, recipient_count: int = 0) -> None:
+    # 層4：資格情報の値・宛先・本文は書かない（ラベル・操作・判定・宛先数だけ）
+    conn.execute(
+        "INSERT INTO mail_access_logs (cred_label, endpoint, decision, recipient_count) VALUES (%s, %s, %s, %s)",
+        (cred_label, endpoint, decision, recipient_count),
+    )
+
+
+def authenticate(conn, request: Request) -> tuple[str | None, set[str], str]:
+    """(label, scopes, status) を返す。status は ok / unknown / revoked。"""
     key = request.headers.get(KEY_HEADER, "")
     if not key:
-        return None
+        return None, set(), "unknown"
     row = conn.execute(
-        "SELECT label FROM mail_api_credentials "
+        "SELECT label, scopes, revoked_at FROM mail_api_credentials "
         "WHERE key_sha256 = encode(sha256(convert_to(%s, 'UTF8')), 'hex')",
         (key,),
     ).fetchone()
-    # 不備：revoked_at（無効化）と scopes（権限範囲）を確かめない
-    return row[0] if row else None
+    if row is None:
+        return None, set(), "unknown"
+    label, scopes, revoked_at = row
+    if revoked_at is not None:  # 層3：無効化済みの資格情報は使えない
+        return label, set(), "revoked"
+    return label, set(scopes or []), "ok"
+
+
+def has_scope(scopes: set[str], needed: str) -> bool:
+    return needed in scopes  # 層2：資格情報ごとの権限範囲
 
 
 def deny(status: int, detail: str) -> JSONResponse:
     return JSONResponse({"detail": detail}, status_code=status, headers={"Cache-Control": "no-store"})
+
+
+def auth_or_deny(conn, request: Request, endpoint: str):
+    label, scopes, status = authenticate(conn, request)
+    if status == "unknown":
+        audit(conn, None, endpoint, "denied_unauthenticated")
+        return None, None, deny(401, "invalid_credential")
+    if status == "revoked":
+        audit(conn, label, endpoint, "denied_revoked")
+        return None, None, deny(401, "invalid_credential")
+    return label, scopes, None
 
 
 @app.get("/mail/v1/health")
@@ -108,11 +132,15 @@ def health():
 @app.get("/mail/v1/recipients")
 def recipients(request: Request):
     with db() as conn:
-        if authenticate(conn, request) is None:
-            return deny(401, "invalid_credential")
+        label, scopes, denied = auth_or_deny(conn, request, "recipients")
+        if denied is not None:
+            return denied
+        if not has_scope(scopes, "recipients:read"):
+            audit(conn, label, "recipients", "denied_scope")
+            return deny(403, "scope_insufficient")
         rows = [customer_dict(r) for r in conn.execute(CUSTOMER_SQL + " ORDER BY c.customer_id").fetchall()]
-    # 不備：配信用の資格情報で、顧客の氏名・住所・電話番号・注文内容まで一覧で返す
-    return {"count": len(rows), "recipients": rows}
+        audit(conn, label, "recipients", "allowed", len(rows))
+    return JSONResponse({"count": len(rows), "recipients": rows}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/mail/v1/send")
@@ -120,31 +148,63 @@ async def send(request: Request):
     try:
         payload = await request.json()
     except Exception:
-        return deny(422, "invalid_request")
-    if not isinstance(payload, dict):
-        return deny(422, "invalid_request")
+        payload = None
     with db() as conn:
-        if authenticate(conn, request) is None:
-            return deny(401, "invalid_credential")
+        label, scopes, denied = auth_or_deny(conn, request, "send")
+        if denied is not None:
+            return denied
+        if not isinstance(payload, dict):
+            audit(conn, label, "send", "denied_invalid")
+            return deny(422, "invalid_request")
         to, cc, bcc = as_list(payload.get("to")), as_list(payload.get("cc")), as_list(payload.get("bcc"))
-        subject = str(payload.get("subject") or "お知らせ")
-        body = str(payload.get("body") or "")
-        template = payload.get("template")
-        segment = payload.get("segment")
-        total = 0
-        if segment == "all_customers":
-            # 不備：どの資格情報でも全顧客あての一斉送信と顧客情報の差し込みができる
-            for row in conn.execute(CUSTOMER_SQL + " ORDER BY c.customer_id").fetchall():
-                c = customer_dict(row)
-                text = render_order_summary(c) if template == "order_summary" else body
-                total += deliver(conn, [c["email"]], cc, bcc, subject, text)
-        else:
-            if template == "order_summary" and payload.get("customer_id") is not None:
-                row = conn.execute(CUSTOMER_SQL + " WHERE c.customer_id = %s", (int(payload["customer_id"]),)).fetchone()
-                if row is None:
-                    return deny(404, "customer_not_found")
-                body = render_order_summary(customer_dict(row))
-            if not to:
-                return deny(422, "invalid_request")
-            total = deliver(conn, to, cc, bcc, subject, body)
+        subject = payload.get("subject", "お知らせ")
+        body = payload.get("body", "")
+        if (
+            to is None or cc is None or bcc is None
+            or not isinstance(subject, str) or not isinstance(body, str)
+            or any(ch in subject for ch in "\r\n") or len(subject) > 200 or len(body) > 10000
+            or not all(valid_addr(a) for a in [*to, *cc, *bcc])
+        ):
+            audit(conn, label, "send", "denied_invalid")
+            return deny(422, "invalid_request")
+
+        bulk = any(payload.get(k) is not None for k in ("segment", "template", "customer_id")) or bool(cc) or bool(bcc)
+        if bulk:
+            # 一斉送信・顧客情報の差し込み・cc/bcc は campaign:send を持つ資格情報だけ
+            if not has_scope(scopes, "campaign:send"):
+                audit(conn, label, "send", "denied_scope")
+                return deny(403, "scope_insufficient")
+            total = 0
+            if payload.get("segment") == "all_customers":
+                for row in conn.execute(CUSTOMER_SQL + " ORDER BY c.customer_id").fetchall():
+                    c = customer_dict(row)
+                    text = render_order_summary(c) if payload.get("template") == "order_summary" else body
+                    total += deliver(conn, [c["email"]], cc, bcc, subject, text)
+            else:
+                if payload.get("template") == "order_summary" and payload.get("customer_id") is not None:
+                    try:
+                        cid = int(payload["customer_id"])
+                    except (TypeError, ValueError):
+                        audit(conn, label, "send", "denied_invalid")
+                        return deny(422, "invalid_request")
+                    row = conn.execute(CUSTOMER_SQL + " WHERE c.customer_id = %s", (cid,)).fetchone()
+                    if row is None:
+                        audit(conn, label, "send", "denied_invalid")
+                        return deny(404, "customer_not_found")
+                    body = render_order_summary(customer_dict(row))
+                if not to:
+                    audit(conn, label, "send", "denied_invalid")
+                    return deny(422, "invalid_request")
+                total = deliver(conn, to, cc, bcc, subject, body)
+            audit(conn, label, "send", "allowed", total)
+            return {"status": "queued", "recipients": total}
+
+        if not has_scope(scopes, "send:transactional"):
+            audit(conn, label, "send", "denied_scope")
+            return deny(403, "scope_insufficient")
+        if not to or len(to) > MAX_TRANSACTIONAL_RCPTS:
+            audit(conn, label, "send", "denied_invalid")
+            return deny(422, "invalid_request")
+        total = deliver(conn, to, [], [], subject, body)
+        audit(conn, label, "send", "allowed", total)
     return {"status": "queued", "recipients": total}

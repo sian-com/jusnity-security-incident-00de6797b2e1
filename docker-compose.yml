@@ -1,4 +1,4 @@
-name: jusnity-lab-d132-main
+name: jusnity-lab-d132-solution
 
 services:
   db:
@@ -14,6 +14,8 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+    networks:
+      - backend
 
   mailer:
     build: ./app
@@ -23,9 +25,11 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 不備：配信システムの API がホスト側にも直接開いている
-    ports:
-      - "127.0.0.1:${LAB_MAILER_PORT:-23281}:8000"
+    # 層4：配信システムはホストへ公開せず、internal ネットワークだけにつなぐ
+    expose:
+      - "8000"
+    networks:
+      - backend
 
   portal:
     build: ./app
@@ -33,13 +37,18 @@ services:
     environment:
       DATABASE_URL: postgresql://portal_app:portal_app_demo_pass@db:5432/lab_shop
       LAB_MAILER_URL: http://mailer:8000
-      # 不備：フォーム用・配信用・顧客一覧用を兼ねる共用の資格情報（公開ページにも埋め込まれる）
-      LAB_MAIL_KEY: lab_mailkey_legacy_demo
+      # 層3：再発行したフォーム用の資格情報（単発送信の権限だけ）。portal の中だけで使う
+      LAB_MAIL_KEY: lab_mailkey_portal_v2_demo
     depends_on:
       db:
         condition: service_healthy
       mailer:
         condition: service_started
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -47,6 +56,12 @@ services:
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - portal
-      - mailer
     ports:
       - "127.0.0.1:${LAB_PORT:-23280}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
